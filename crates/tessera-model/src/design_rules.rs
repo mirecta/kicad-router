@@ -25,6 +25,13 @@ pub struct DesignRules {
     /// (KiCad's default).
     #[serde(default)]
     pub min_connection_nm: i64,
+    /// Smallest drilled hole, vias included (`min_through_hole_diameter`);
+    /// 0 = unchecked.
+    #[serde(default)]
+    pub min_through_hole_nm: i64,
+    /// Smallest via pad (`min_via_diameter`); 0 = unchecked.
+    #[serde(default)]
+    pub min_via_diameter_nm: i64,
 }
 
 impl Default for DesignRules {
@@ -39,6 +46,8 @@ impl Default for DesignRules {
             min_copper_edge_clearance_nm: 500_000,
             min_track_width_nm: 0,
             min_connection_nm: 0,
+            min_through_hole_nm: 0,
+            min_via_diameter_nm: 0,
         }
     }
 }

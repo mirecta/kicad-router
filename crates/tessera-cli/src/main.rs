@@ -12,7 +12,7 @@ fn main() -> Result<()> {
         route_command(&args[2..])
     } else {
         eprintln!(
-            "Usage: tessera-cli route [--plane LAYER=NET]... [--no-pours] [--track-net NET]... [--hard-fill NET]... [--keep-vias] [--reroutable-from ORIGINAL.kicad_pcb] [--new-items FILE.json] <input.kicad_pcb> <output.kicad_pcb>"
+            "Usage: tessera-cli route [--plane LAYER=NET]... [--no-pours] [--track-net NET]... [--hard-fill NET]... [--keep-vias] [--no-zone-planes] [--via-in-pad] [--current NET=AMPS]... [--temp-rise C] [--reroutable-from ORIGINAL.kicad_pcb] [--new-items FILE.json] <input.kicad_pcb> <output.kicad_pcb>"
         );
         std::process::exit(2);
     }
@@ -59,25 +59,30 @@ fn main() -> Result<()> {
 /// spot inside the same pour, and reported as moved or dropped.
 /// `--keep-vias` keeps every via where it is (thermal vias, via fences).
 ///
+/// New vias stay out of SMD pads; `--via-in-pad` allows them there (for a
+/// board fabbed with filled, capped vias).
+///
+/// An inner layer not given as a `--plane` whose zones are of one net and
+/// cover at least 80 % of the board is taken as that net's plane;
+/// `--no-zone-planes` routes on such layers instead.
+///
+/// `--current NET=AMPS` (repeatable) routes that net as wide as IPC-2221
+/// asks for the current on the most demanding signal layer, with
+/// `--temp-rise C` (default 10) and the stackup's copper thickness, never
+/// narrower than its class; it then reports the resistance and voltage
+/// drop of the net's worst pad-to-pad path, and tracks narrower than
+/// needed (`current:` / `current warning:` lines).
+///
 /// `--reroutable-from ORIGINAL.kicad_pcb`, for such a later pass: every
 /// track and via of the input that isn't in the original is the router's
 /// own earlier output, and rip-up may take it out and route its net again
 /// (it's removed from the written file). The original's copper is never
 /// touched.
 fn route_command(args: &[String]) -> Result<()> {
-    let RouteArgs {
-        input,
-        output,
-        planes: plane_args,
-        no_pours,
-        track_nets,
-        hard_fills,
-        keep_vias,
-        new_items,
-        reroutable_from,
-    } = parse_route_args(args)?;
-    let input_path = PathBuf::from(input);
-    let output_path = PathBuf::from(output);
+    let args = parse_route_args(args)?;
+    let input_path = PathBuf::from(args.input);
+    let output_path = PathBuf::from(args.output);
+    let new_items = args.new_items;
 
     let pcb_text = fs::read_to_string(&input_path)
         .with_context(|| format!("reading {}", input_path.display()))?;
@@ -96,20 +101,13 @@ fn route_command(args: &[String]) -> Result<()> {
     if let Some(text) = &dru_text {
         apply_custom_rules(&mut board, text)?;
     }
-    add_planes(&mut board, &plane_args)?;
-    set_hard_fills(&mut board, &hard_fills)?;
-    board.fixed_vias = keep_vias;
-    if !no_pours {
-        set_pour_nets(&mut board, &track_nets)?;
-    }
-    if let Some(base) = reroutable_from {
-        mark_reroutable(&mut board, base, pro_text.as_deref())?;
-    }
+    let currents = set_up(&mut board, &args, pro_text.as_deref())?;
     let original_tracks = board.tracks.clone();
     let original_vias = board.vias.clone();
 
     let report = tessera_engine::route_board(&mut board);
     print_report(&board, &report);
+    print_currents(&board, &currents, args.temp_rise_c);
 
     let changes = changes(&original_tracks, &original_vias, &board);
     let pcb_text = rip_out(&pcb_text, &board, &changes)?;
@@ -243,23 +241,94 @@ fn print_report(board: &tessera_model::Board, report: &tessera_engine::RouteRepo
         let name = board.nets.get(net).map_or("?", |n| n.name.as_str());
         eprintln!("unrouted: {name} {} -> {}", mm((a.x, a.y)), mm((b.x, b.y)));
     }
+    for (net, a, b) in &report.via_in_pad_would_route {
+        let name = board.nets.get(net).map_or("?", |n| n.name.as_str());
+        eprintln!(
+            "routes with a via in an SMD pad (--via-in-pad): {name} {} -> {}",
+            mm((a.x, a.y)),
+            mm((b.x, b.y))
+        );
+    }
+}
+
+/// A polygon's area (shoelace), nm².
+#[allow(clippy::cast_precision_loss)]
+fn area(polygon: &tessera_geom::Polygon) -> f64 {
+    let v = &polygon.vertices;
+    let twice: f64 = (0..v.len())
+        .map(|i| {
+            let (a, b) = (v[i], v[(i + 1) % v.len()]);
+            a.x as f64 * b.y as f64 - b.x as f64 * a.y as f64
+        })
+        .sum();
+    twice.abs() / 2.0
+}
+
+/// The share of the board an inner layer's zones of one net must cover
+/// for that layer to be taken as the net's plane.
+const ZONE_PLANE_SHARE: f64 = 0.8;
+
+/// Each inner copper layer not given as a `--plane` whose zones are all of
+/// one net and cover at least [`ZONE_PLANE_SHARE`] of the board becomes
+/// that net's plane: a board drawn with a GND zone over all of In1.Cu
+/// means a GND plane there, not a layer to route signals through.
+/// Returns (layer, net, share) of each.
+fn add_zone_planes(board: &mut tessera_model::Board) -> Vec<(String, String, f64)> {
+    let Some(outline) = &board.outline else {
+        return Vec::new();
+    };
+    let board_area = area(outline);
+    if board_area <= 0.0 {
+        return Vec::new();
+    }
+    let inner: Vec<tessera_model::LayerId> = board
+        .layers
+        .iter()
+        .skip(1)
+        .take(board.layers.len().saturating_sub(2))
+        .map(|l| l.id)
+        .collect();
+    let mut added = Vec::new();
+    for layer in inner {
+        if board.planes.iter().any(|p| p.layer == layer) {
+            continue;
+        }
+        let zones: Vec<&tessera_model::CopperZone> = board
+            .copper_zones
+            .iter()
+            .filter(|z| z.layers.contains(&layer))
+            .collect();
+        let Some(net) = zones.first().map(|z| z.net) else {
+            continue;
+        };
+        if net.is_none() || zones.iter().any(|z| z.net != net) {
+            continue;
+        }
+        let share = zones
+            .iter()
+            .filter_map(|z| z.outline.as_ref())
+            .map(|o| area(o) / board_area)
+            .sum::<f64>()
+            .min(1.0);
+        if share >= ZONE_PLANE_SHARE {
+            board.planes.push(Plane { layer, net });
+            let name = |id| {
+                board
+                    .layers
+                    .iter()
+                    .find(|l| l.id == id)
+                    .map_or("?".to_string(), |l| l.name.clone())
+            };
+            added.push((name(layer), board.nets[&net].name.clone(), share));
+        }
+    }
+    added
 }
 
 /// Why a run that routed nothing may have failed: the share of each
 /// routing layer that protected fills (`--hard-fill`) and track keepouts
 /// cover, the obstacles a caller can lift.
 fn blocked_copper(board: &tessera_model::Board) -> String {
-    #[allow(clippy::cast_precision_loss)]
-    fn area(polygon: &tessera_geom::Polygon) -> f64 {
-        let v = &polygon.vertices;
-        let twice: f64 = (0..v.len())
-            .map(|i| {
-                let (a, b) = (v[i], v[(i + 1) % v.len()]);
-                a.x as f64 * b.y as f64 - b.x as f64 * a.y as f64
-            })
-            .sum();
-        twice.abs() / 2.0
-    }
     let Some(outline) = &board.outline else {
         return "no board outline".to_string();
     };
@@ -392,6 +461,7 @@ fn changes(
 /// A `--plane LAYER=NET` argument, as names.
 type PlaneArg = (String, String);
 
+#[allow(clippy::struct_excessive_bools)] // one per command-line switch
 struct RouteArgs<'a> {
     input: &'a String,
     output: &'a String,
@@ -402,6 +472,10 @@ struct RouteArgs<'a> {
     track_nets: Vec<&'a String>,
     new_items: Option<&'a String>,
     reroutable_from: Option<&'a String>,
+    currents: Vec<(String, f64)>,
+    temp_rise_c: f64,
+    zone_planes: bool,
+    via_in_pad: bool,
 }
 
 /// `[--plane LAYER=NET]... [--new-items FILE] <input> <output>`.
@@ -413,6 +487,10 @@ fn parse_route_args(args: &[String]) -> Result<RouteArgs<'_>> {
     let mut keep_vias = false;
     let mut track_nets = Vec::new();
     let mut reroutable_from = None;
+    let mut currents = Vec::new();
+    let mut temp_rise_c = DEFAULT_TEMP_RISE_C;
+    let mut zone_planes = true;
+    let mut via_in_pad = false;
     let mut positional = Vec::new();
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
@@ -427,6 +505,28 @@ fn parse_route_args(args: &[String]) -> Result<RouteArgs<'_>> {
                 rest.next()
                     .context("--reroutable-from needs the original .kicad_pcb")?,
             );
+        } else if arg == "--current" {
+            let spec = rest.next().context("--current needs NET=AMPS")?;
+            let (net, amps) = spec
+                .rsplit_once('=')
+                .with_context(|| format!("--current {spec}: expected NET=AMPS"))?;
+            let amps: f64 = amps
+                .parse()
+                .ok()
+                .filter(|a: &f64| *a > 0.0)
+                .with_context(|| format!("--current {spec}: AMPS must be a positive number"))?;
+            currents.push((net.to_string(), amps));
+        } else if arg == "--temp-rise" {
+            let value = rest.next().context("--temp-rise needs degrees C")?;
+            temp_rise_c = value
+                .parse()
+                .ok()
+                .filter(|t: &f64| *t > 0.0)
+                .with_context(|| format!("--temp-rise {value}: expected a positive number"))?;
+        } else if arg == "--via-in-pad" {
+            via_in_pad = true;
+        } else if arg == "--no-zone-planes" {
+            zone_planes = false;
         } else if arg == "--keep-vias" {
             keep_vias = true;
         } else if arg == "--no-pours" {
@@ -456,7 +556,151 @@ fn parse_route_args(args: &[String]) -> Result<RouteArgs<'_>> {
         track_nets,
         new_items,
         reroutable_from,
+        currents,
+        temp_rise_c,
+        zone_planes,
+        via_in_pad,
     })
+}
+
+/// The route arguments applied to `board`: planes (given, then from
+/// zones), protected fills, via handling, current widths, pour nets and
+/// reroutable copper. Returns the `--current` nets.
+fn set_up(
+    board: &mut tessera_model::Board,
+    args: &RouteArgs,
+    pro_text: Option<&str>,
+) -> Result<Vec<(tessera_model::NetId, f64)>> {
+    add_planes(board, &args.planes)?;
+    if args.zone_planes {
+        for (layer, net, share) in add_zone_planes(board) {
+            eprintln!(
+                "plane from zone: {layer}={net} (its zone covers {:.0}% of the board; --no-zone-planes to route on it)",
+                share * 100.0
+            );
+        }
+    }
+    set_hard_fills(board, &args.hard_fills)?;
+    board.fixed_vias = args.keep_vias;
+    board.via_in_pad = args.via_in_pad;
+    let currents = set_current_widths(board, &args.currents, args.temp_rise_c)?;
+    if !args.no_pours {
+        set_pour_nets(board, &args.track_nets)?;
+    }
+    if let Some(base) = args.reroutable_from {
+        mark_reroutable(board, base, pro_text)?;
+    }
+    Ok(currents)
+}
+
+/// `--temp-rise` unless given: the usual design point for a signal board.
+const DEFAULT_TEMP_RISE_C: f64 = 10.0;
+
+/// Widens each `--current` net to what its current needs on the most
+/// demanding signal layer (IPC-2221), never below its class width;
+/// returns the nets with their currents.
+fn set_current_widths(
+    board: &mut tessera_model::Board,
+    currents: &[(String, f64)],
+    temp_rise_c: f64,
+) -> Result<Vec<(tessera_model::NetId, f64)>> {
+    let mut nets = Vec::new();
+    for (name, amps) in currents {
+        let net = board
+            .nets
+            .values()
+            .find(|n| &n.name == name)
+            .with_context(|| format!("--current: no net named {name}"))?
+            .id;
+        let needed = tessera_drc::required_widths(board, *amps, temp_rise_c)
+            .into_iter()
+            .map(|(_, w)| w)
+            .max()
+            .unwrap_or(0);
+        let class = board.track_width_for(net).unwrap_or(0);
+        if needed > class {
+            board.overrides.track_width_nm.insert(net, needed);
+        }
+        nets.push((net, *amps));
+    }
+    Ok(nets)
+}
+
+/// One line per `--current` net: the width it needs and got, and the
+/// resistance and voltage drop of its worst pad-to-pad path; another for
+/// tracks narrower than needed (the user's own, or necks out of
+/// fine-pitch pads).
+#[allow(clippy::cast_precision_loss)]
+fn print_currents(
+    board: &tessera_model::Board,
+    currents: &[(tessera_model::NetId, f64)],
+    temp_rise_c: f64,
+) {
+    let mm = |nm: i64| format!("{:.2}", nm as f64 / 1e6);
+    let layer_name = |id| {
+        board
+            .layers
+            .iter()
+            .find(|l| l.id == id)
+            .map_or("?", |l| l.name.as_str())
+    };
+    let pad_name = |id| {
+        board.pads.iter().find(|p| p.id == id).map_or_else(
+            || "?".to_string(),
+            |p| {
+                format!(
+                    "{}.{}",
+                    p.reference.as_deref().unwrap_or("?"),
+                    p.number.as_deref().unwrap_or("?")
+                )
+            },
+        )
+    };
+    for &(net, amps) in currents {
+        let name = board.nets.get(&net).map_or("?", |n| n.name.as_str());
+        let check = tessera_drc::check_current(board, net, amps, temp_rise_c);
+        let needs: Vec<String> = check
+            .required
+            .iter()
+            .map(|(l, w)| format!("{} {} mm", layer_name(*l), mm(*w)))
+            .collect();
+        let width = board.track_width_for(net).unwrap_or(0);
+        let path = match check.worst {
+            Some((a, b, ohms, length)) => format!(
+                "; worst path {} -> {}: {} mm, {:.1} mOhm, {:.0} mV",
+                pad_name(a),
+                pad_name(b),
+                mm(length),
+                ohms * 1e3,
+                ohms * amps * 1e3
+            ),
+            None if board.is_plane_net(net)
+                || board.is_pour_net(net)
+                || board.zone_fills.iter().any(|f| f.net == net) =>
+            {
+                "; carried by its pour".to_string()
+            }
+            None => String::new(),
+        };
+        eprintln!(
+            "current: {name} {amps} A ({temp_rise_c} C rise) needs {}; routed at {} mm{path}",
+            needs.join(", "),
+            mm(width)
+        );
+        if let Some((segment, layer, w)) = check.narrow.iter().min_by_key(|(_, _, w)| *w) {
+            #[allow(clippy::cast_precision_loss)]
+            let at = |p: tessera_geom::Point| {
+                format!("({:.3}, {:.3})", p.x as f64 / 1e6, p.y as f64 / 1e6)
+            };
+            eprintln!(
+                "current warning: {name} has {} track(s) narrower than needed, narrowest {} mm on {} at {}",
+                check.narrow.len(),
+                mm(*w),
+                layer_name(*layer),
+                at(segment.a)
+            );
+        }
+    }
 }
 
 /// Marks every track and via of `board` that isn't in the `base` board
@@ -591,8 +835,7 @@ fn new_items_json(
     let outline: Vec<[i64; 2]> = board
         .outline
         .as_ref()
-        .map(|o| o.vertices.iter().map(|p| [p.x, p.y]).collect())
-        .unwrap_or_default();
+        .map_or_default(|o| o.vertices.iter().map(|p| [p.x, p.y]).collect());
     let zones = planes
         .iter()
         .map(|p| {
@@ -618,4 +861,91 @@ fn new_items_json(
         "removed_vias": via_list(removed_vias)?,
         "zones": zones,
     }))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tessera_geom::{Point, Polygon};
+    use tessera_model::{Board, CopperZone, Layer, LayerId, Net, NetClass, NetId};
+
+    fn square(half: i64) -> Polygon {
+        Polygon::new(vec![
+            Point::new(-half, -half),
+            Point::new(half, -half),
+            Point::new(half, half),
+            Point::new(-half, half),
+        ])
+    }
+
+    /// Four layers, a 20 mm board; GND over all of In1.Cu, +3V3 over a
+    /// quarter of In2.Cu.
+    fn four_layers() -> Board {
+        let mut board = Board::new();
+        for (id, name) in [(0, "F.Cu"), (1, "In1.Cu"), (2, "In2.Cu"), (3, "B.Cu")] {
+            board.layers.push(Layer::copper(LayerId(id), name));
+        }
+        board
+            .net_classes
+            .insert("Default".into(), NetClass::default_placeholder());
+        for (id, name) in [(1, "GND"), (2, "+3V3")] {
+            board.nets.insert(
+                NetId(id),
+                Net {
+                    id: NetId(id),
+                    name: name.into(),
+                    net_class: "Default".into(),
+                },
+            );
+        }
+        board.outline = Some(square(10_000_000));
+        for (net, layer, half) in [(1, 1, 10_000_000), (2, 2, 5_000_000)] {
+            board.copper_zones.push(CopperZone {
+                net: NetId(net),
+                layers: vec![LayerId(layer)],
+                outline: Some(square(half)),
+                thermal_gap_nm: 0,
+                thermal_bridge_nm: 0,
+                min_thickness_nm: 0,
+            });
+        }
+        board
+    }
+
+    #[test]
+    fn an_inner_layer_poured_all_over_with_one_net_is_its_plane() {
+        let mut board = four_layers();
+        let added = add_zone_planes(&mut board);
+        assert_eq!(added.len(), 1, "{added:?}");
+        assert_eq!(
+            (added[0].0.as_str(), added[0].1.as_str()),
+            ("In1.Cu", "GND")
+        );
+        assert_eq!(
+            board.planes,
+            vec![Plane {
+                layer: LayerId(1),
+                net: NetId(1)
+            }]
+        );
+    }
+
+    #[test]
+    fn a_layer_given_as_a_plane_or_shared_by_two_nets_is_left_alone() {
+        let mut board = four_layers();
+        board.planes.push(Plane {
+            layer: LayerId(1),
+            net: NetId(2),
+        });
+        board.copper_zones[1].outline = Some(square(10_000_000));
+        board.copper_zones.push(CopperZone {
+            net: NetId(1),
+            layers: vec![LayerId(2)],
+            outline: Some(square(1_000_000)),
+            thermal_gap_nm: 0,
+            thermal_bridge_nm: 0,
+            min_thickness_nm: 0,
+        });
+        assert!(add_zone_planes(&mut board).is_empty());
+    }
 }

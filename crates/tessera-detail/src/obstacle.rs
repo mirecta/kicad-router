@@ -166,6 +166,35 @@ impl Obstacle {
     }
 }
 
+/// Each pad, per layer — and, unless `Board::via_in_pad`, an SMD pad's
+/// copper again as a no-net, vias-only obstacle: no new via in an SMD pad,
+/// not even of its own net (an open via wicks the solder away).
+fn pad_obstacles(board: &Board, obstacles: &mut Vec<Obstacle>) {
+    for pad in &board.pads {
+        let shape = pad_shape(&pad.shape);
+        for &layer in &pad.layers {
+            obstacles.push(Obstacle {
+                shape: shape.clone(),
+                layer,
+                net: pad.net,
+                kind: kind_of(pad.locked),
+                clearance: ObstacleClearance::NetClass,
+                blocks: Blocks::Both,
+            });
+            if pad.drill_nm.is_none() && !board.via_in_pad {
+                obstacles.push(Obstacle {
+                    shape: shape.clone(),
+                    layer,
+                    net: NetId::NONE,
+                    kind: ObstacleKind::Frozen,
+                    clearance: ObstacleClearance::Fixed(0),
+                    blocks: Blocks::ViasOnly,
+                });
+            }
+        }
+    }
+}
+
 fn pad_shape(shape: &PadShape) -> ObstacleShape {
     match shape {
         PadShape::Circle(c) => ObstacleShape::Circle(*c),
@@ -222,19 +251,7 @@ pub fn obstacles_from_board(board: &Board) -> Vec<Obstacle> {
         }
     }
 
-    for pad in &board.pads {
-        let shape = pad_shape(&pad.shape);
-        for &layer in &pad.layers {
-            obstacles.push(Obstacle {
-                shape: shape.clone(),
-                layer,
-                net: pad.net,
-                kind: kind_of(pad.locked),
-                clearance: ObstacleClearance::NetClass,
-                blocks: Blocks::Both,
-            });
-        }
-    }
+    pad_obstacles(board, &mut obstacles);
 
     // Fills are refilled around new copper afterwards and constrain
     // nothing, except the pours the caller protects.

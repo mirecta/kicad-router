@@ -65,7 +65,7 @@ impl NetClassRules {
         let priorities = settings
             .and_then(|s| s.get("classes"))
             .and_then(serde_json::Value::as_array)
-            .map(|classes| {
+            .map_or_default(|classes| {
                 classes
                     .iter()
                     .filter_map(|c| {
@@ -74,12 +74,11 @@ impl NetClassRules {
                         Some((name, priority.unwrap_or(i64::MAX)))
                     })
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         let assignments = settings
             .and_then(|s| s.get("netclass_assignments"))
             .and_then(serde_json::Value::as_object)
-            .map(|map| {
+            .map_or_default(|map| {
                 map.iter()
                     .map(|(net, v)| {
                         let classes = match v {
@@ -93,12 +92,11 @@ impl NetClassRules {
                         (net.clone(), classes)
                     })
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         let patterns = settings
             .and_then(|s| s.get("netclass_patterns"))
             .and_then(serde_json::Value::as_array)
-            .map(|list| {
+            .map_or_default(|list| {
                 list.iter()
                     .filter_map(|p| {
                         let text = p.get("pattern")?.as_str()?.to_string();
@@ -107,8 +105,7 @@ impl NetClassRules {
                         Some(Pattern { text, regex, class })
                     })
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         Self {
             priorities,
             assignments,

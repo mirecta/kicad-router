@@ -22,7 +22,15 @@ pub struct Layer {
     pub id: LayerId,
     pub name: String,
     pub kind: LayerKind,
+    /// Copper thickness from the board's stackup, if it gives one (KiCad's
+    /// default is 35 µm, "1 oz").
+    #[serde(default)]
+    pub copper_thickness_nm: Option<i64>,
 }
+
+/// KiCad's default copper thickness, for a layer the stackup says nothing
+/// about.
+pub const DEFAULT_COPPER_THICKNESS_NM: i64 = 35_000;
 
 impl Layer {
     #[must_use]
@@ -31,6 +39,14 @@ impl Layer {
             id,
             name: name.into(),
             kind: LayerKind::Copper,
+            copper_thickness_nm: None,
         }
+    }
+
+    /// The copper thickness, or [`DEFAULT_COPPER_THICKNESS_NM`].
+    #[must_use]
+    pub fn thickness_nm(&self) -> i64 {
+        self.copper_thickness_nm
+            .unwrap_or(DEFAULT_COPPER_THICKNESS_NM)
     }
 }

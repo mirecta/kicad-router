@@ -73,6 +73,10 @@ pub struct Board {
     /// the way of new tracks, within the same pour.
     #[serde(default)]
     pub fixed_vias: bool,
+    /// New vias may sit in SMD pads (boards fabbed with filled, capped
+    /// vias). Off by default: an open via in a pad wicks the solder away.
+    #[serde(default)]
+    pub via_in_pad: bool,
     /// Existing tracks and vias the router may rip up and route again —
     /// its own output from an earlier pass, never the user's routing (set
     /// by the caller, who knows which is which).
@@ -234,11 +238,13 @@ impl Board {
     }
 
     /// `(diameter, drill)` for a via newly routed on `net`: the net
-    /// class's own sizes, with the diameter enlarged if that's needed for
-    /// the annular ring to meet the board's `min_via_annular_width` — a
-    /// router must never emit a via its own board's rules reject. Real
-    /// case: a project whose Default class says 0.6/0.3mm on a board
-    /// requiring a 0.2mm ring gets 0.7/0.3mm.
+    /// class's own sizes, raised to the board's `min_through_hole_diameter`
+    /// and `min_via_diameter`, with the diameter enlarged if that's needed
+    /// for the annular ring to meet `min_via_annular_width` — a router must
+    /// never emit a via its own board's rules reject. Real cases: a project
+    /// whose Default class says 0.6/0.3mm on a board requiring a 0.2mm ring
+    /// gets 0.7/0.3mm; a 0.2 mm class drill on a board whose min hole is
+    /// 0.3 mm gets 0.3 mm (126 `drill_out_of_range` on navcoms-lte).
     #[must_use]
     pub fn via_size_for(&self, net: NetId) -> Option<(i64, i64)> {
         let class = self.net_class_for(net)?;
@@ -248,7 +254,10 @@ impl Board {
             .get(&net)
             .copied()
             .unwrap_or((class.via_diameter_nm, class.via_drill_nm));
-        let diameter_nm = diameter_nm.max(drill_nm + 2 * self.rules.min_via_annular_width_nm);
+        let drill_nm = drill_nm.max(self.rules.min_through_hole_nm);
+        let diameter_nm = diameter_nm
+            .max(self.rules.min_via_diameter_nm)
+            .max(drill_nm + 2 * self.rules.min_via_annular_width_nm);
         Some((diameter_nm, drill_nm))
     }
 
@@ -461,5 +470,24 @@ mod tests {
         assert!(board.pad_reaches_own_zone(&pad(5_000_000, vec![LayerId(0), LayerId(1)])));
         assert!(!board.pad_reaches_own_zone(&pad(5_000_000, vec![LayerId(0)])));
         assert!(!board.pad_reaches_own_zone(&pad(20_000_000, vec![LayerId(1)])));
+    }
+
+    #[test]
+    fn a_new_via_is_never_smaller_than_the_boards_minimums() {
+        let mut board = sample_board();
+        let net = NetId(1);
+        board.net_classes.get_mut("Default").unwrap().via_drill_nm = 200_000;
+        board
+            .net_classes
+            .get_mut("Default")
+            .unwrap()
+            .via_diameter_nm = 400_000;
+        board.rules.min_via_annular_width_nm = 50_000;
+        board.rules.min_through_hole_nm = 300_000;
+        assert_eq!(board.via_size_for(net), Some((400_000, 300_000)));
+        board.rules.min_via_diameter_nm = 450_000;
+        assert_eq!(board.via_size_for(net), Some((450_000, 300_000)));
+        board.rules.min_via_annular_width_nm = 100_000;
+        assert_eq!(board.via_size_for(net), Some((500_000, 300_000)));
     }
 }

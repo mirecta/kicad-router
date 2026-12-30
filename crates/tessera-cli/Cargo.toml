@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 tessera-engine = { path = "../tessera-engine" }
+tessera-drc = { path = "../tessera-drc" }
 tessera-io-kicad = { path = "../tessera-io-kicad" }
 tessera-io-dsn = { path = "../tessera-io-dsn" }
 tessera-model = { path = "../tessera-model" }

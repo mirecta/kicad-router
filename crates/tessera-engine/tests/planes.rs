@@ -117,3 +117,55 @@ fn a_plane_pad_already_wired_by_the_user_is_left_alone() {
     assert_eq!(report.fanouts, 0);
     assert_eq!(board.vias.iter().filter(|v| v.net == NetId(2)).count(), 1);
 }
+
+/// Three GND pads on F.Cu inside one F.Cu GND fill, In1.Cu the GND plane:
+/// one fanout via joins the whole pour to the plane, the other pads need
+/// none of their own.
+#[test]
+fn pads_on_one_pour_share_one_fanout() {
+    let mut board = Board::new();
+    for (id, name) in [(F, "F.Cu"), (IN1, "In1.Cu"), (IN2, "In2.Cu"), (B, "B.Cu")] {
+        board.layers.push(Layer::copper(id, name));
+    }
+    board
+        .net_classes
+        .insert("Default".to_string(), NetClass::default_placeholder());
+    let gnd = NetId(2);
+    board.nets.insert(
+        gnd,
+        Net {
+            id: gnd,
+            name: "GND".to_string(),
+            net_class: "Default".to_string(),
+        },
+    );
+    for k in 0..3 {
+        board.pads.push(pad(
+            k,
+            gnd,
+            Point::new(i64::from(k) * 3_000_000, 0),
+            vec![F],
+            None,
+        ));
+    }
+    board.zone_fills.push(tessera_model::ZoneFill {
+        net: gnd,
+        layer: F,
+        clearance_nm: 0,
+        polygon: tessera_geom::Polygon::new(vec![
+            Point::new(-2_000_000, -2_000_000),
+            Point::new(8_000_000, -2_000_000),
+            Point::new(8_000_000, 2_000_000),
+            Point::new(-2_000_000, 2_000_000),
+        ]),
+        inflation_nm: 0,
+    });
+    board.planes.push(Plane {
+        layer: IN1,
+        net: gnd,
+    });
+    let report = route_board(&mut board);
+    assert_eq!(report.fanouts, 1, "{report:?}");
+    assert_eq!(board.vias.len(), 1);
+    assert!(report.fanout_failed.is_empty());
+}

@@ -22,3 +22,6 @@ license = "GPL-3.0-or-later"
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
+# new in clippy 1.100: wants `assert_eq!(x, [])` over `assert!(x.is_empty())`;
+# the latter reads as well and the tests use it throughout
+assert_is_empty = "allow"

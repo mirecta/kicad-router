@@ -6,6 +6,8 @@ use tessera_global::{GCell, GlobalGrid, NetRequest};
 use crate::negotiate;
 use crate::pair;
 use crate::ripup::{self, OwnRoute};
+mod untangle;
+
 use tessera_model::{
     Board, Connection, Endpoint, LayerId, NetId, Pad, PadId, PadShape, Track, TrackId, Via, ViaId,
 };
@@ -47,6 +49,9 @@ pub struct RouteReport {
     pub moved_vias: Vec<(NetId, Point, Point)>,
     /// Stitching vias no free spot was found for near their own.
     pub dropped_vias: Vec<(NetId, Point)>,
+    /// Of `failed_links`, those that would route with a via in an SMD pad
+    /// (only checked when `Board::via_in_pad` is off).
+    pub via_in_pad_would_route: Vec<(NetId, Point, Point)>,
 }
 
 /// Routes every unrouted net on `board`, committing each successful route
@@ -140,32 +145,7 @@ pub fn route_board(board: &mut Board) -> RouteReport {
                 .as_slice()
         })
         .collect();
-    // Two complete routings on copies of the board — the sequential one,
-    // and one seeded by negotiated congestion — and whichever routes more
-    // connections is kept (the sequential one on a tie). Neither strategy
-    // wins everywhere; keeping the better one is never worse than either.
-    let sequential = route_strategy(
-        board,
-        &all_connections,
-        &waypoints,
-        ids.clone(),
-        full_span,
-        false,
-    );
-    let negotiated = route_strategy(
-        board,
-        &all_connections,
-        &waypoints,
-        ids.clone(),
-        full_span,
-        true,
-    );
-    let failures = |r: &Strategy| r.routes.iter().filter(|x| x.is_none()).count();
-    let chosen = if failures(&negotiated) < failures(&sequential) {
-        negotiated
-    } else {
-        sequential
-    };
+    let chosen = better_strategy(board, &all_connections, &waypoints, &ids, full_span);
     *board = chosen.board;
     let all_connections = chosen.connections;
     let mut routes = chosen.routes;
@@ -187,6 +167,29 @@ pub fn route_board(board: &mut Board) -> RouteReport {
     report.dropped_vias = placed.dropped;
     stitch_pour_islands(board, &all_connections, &mut routes, &mut ids, full_span);
     rejoin_elsewhere(board, &all_connections, &mut routes, &mut ids, full_span);
+    // last, once what fails is final: it only ever improves routed links
+    // (all of a group must route again), so it can't cost a later step
+    // the room it would have rescued a failed link in
+    // and once more after untangling: a group rerouted in a new order
+    // leaves room the routes beside it can now take
+    if untangle::untangle(
+        board,
+        &all_connections,
+        &mut routes,
+        &mut ids,
+        full_span,
+        &paired,
+    ) > 0
+    {
+        optimize(
+            board,
+            &all_connections,
+            &mut routes,
+            &mut ids,
+            full_span,
+            &paired,
+        );
+    }
     report.island_stitches = stitch_lone_fills(board, &mut ids, full_span);
 
     count_nets(&all_connections, &routes, &mut report);
@@ -196,6 +199,7 @@ pub fn route_board(board: &mut Board) -> RouteReport {
         .filter(|(_, r)| r.is_none())
         .map(|(c, _)| (c.net, c.from.position, c.to.position))
         .collect();
+    report.via_in_pad_would_route = via_in_pad_would_route(board, &all_connections, &routes);
     // `count_nets` works over a `HashMap`, so `report.failed`'s order is
     // otherwise as arbitrary as the routing order itself (see
     // `Board::find_unrouted_connections`'s docs) — this doesn't change
@@ -204,6 +208,49 @@ pub fn route_board(board: &mut Board) -> RouteReport {
     report.failed.sort();
 
     report
+}
+
+/// Of the links left unrouted, those that would route if a via could sit
+/// in an SMD pad — for the caller to decide (filled vias, or more room);
+/// none when such vias are allowed already.
+fn via_in_pad_would_route(
+    board: &Board,
+    connections: &[Connection],
+    routes: &[Option<OwnRoute>],
+) -> Vec<(NetId, Point, Point)> {
+    if board.via_in_pad || routes.iter().all(Option::is_some) {
+        return Vec::new();
+    }
+    let mut allowed = board.clone();
+    allowed.via_in_pad = true;
+    connections
+        .iter()
+        .zip(routes)
+        .filter(|(_, r)| r.is_none())
+        .filter(|(c, _)| tessera_detail::route_connection(&allowed, c, &[]).is_some())
+        .map(|(c, _)| (c.net, c.from.position, c.to.position))
+        .collect()
+}
+
+/// Two complete routings on copies of the board — the sequential one,
+/// and one seeded by negotiated congestion — and whichever routes more
+/// connections is kept (the sequential one on a tie). Neither strategy
+/// wins everywhere; keeping the better one is never worse than either.
+fn better_strategy(
+    board: &Board,
+    connections: &[Connection],
+    waypoints: &[&[Point]],
+    ids: &Ids,
+    full_span: (LayerId, LayerId),
+) -> Strategy {
+    let sequential = route_strategy(board, connections, waypoints, ids.clone(), full_span, false);
+    let negotiated = route_strategy(board, connections, waypoints, ids.clone(), full_span, true);
+    let failures = |r: &Strategy| r.routes.iter().filter(|x| x.is_none()).count();
+    if failures(&negotiated) < failures(&sequential) {
+        negotiated
+    } else {
+        sequential
+    }
 }
 
 /// For each link still unrouted between two islands of a poured net (one
@@ -495,11 +542,25 @@ fn track_from_fill(
     ids: &mut Ids,
     full_span: (LayerId, LayerId),
 ) -> bool {
-    let targets: Vec<tessera_model::Endpoint> =
+    let mut targets: Vec<tessera_model::Endpoint> =
         tessera_model::connectivity::pad_islands(board, net)
             .into_iter()
             .flat_map(|island| island.anchors)
             .collect();
+    // also well inside the pad-holding fills near it: the island is often
+    // cut off by a single track, with the rest of the pour just across it
+    let around: Vec<tessera_model::Endpoint> = board.zone_fills[k]
+        .polygon
+        .vertices
+        .iter()
+        .map(|&position| tessera_model::Endpoint {
+            position,
+            layers: Vec::new(),
+        })
+        .collect();
+    for j in lone_and_joined_fills(board, net).1 {
+        targets.extend(points_in_fill(board, net, j, &around));
+    }
     let starts = points_in_fill(board, net, k, &targets);
     let d2 = |a: Point, b: Point| i128::from(a.x - b.x).pow(2) + i128::from(a.y - b.y).pow(2);
     let mut pairs: Vec<(&tessera_model::Endpoint, &tessera_model::Endpoint)> = starts
@@ -507,7 +568,10 @@ fn track_from_fill(
         .flat_map(|a| targets.iter().map(move |b| (a, b)))
         .collect();
     pairs.sort_by_key(|(a, b)| d2(a.position, b.position));
-    pairs.dedup_by_key(|(a, b)| (a.position, b.position));
+    // the nearest start for each target: a blocked target isn't tried
+    // again from the next start over
+    let mut seen = std::collections::HashSet::new();
+    pairs.retain(|(_, b)| seen.insert(b.position));
     let tries: Vec<Connection> = pairs
         .into_iter()
         .take(OTHER_ANCHOR_TRIES)
@@ -661,7 +725,7 @@ fn negotiate_global_routes(board: &Board, all_connections: &[Connection]) -> Vec
         .paths
         .into_iter()
         .map(|path| {
-            path.map(|cells| {
+            path.map_or_default(|cells| {
                 dedup_points(
                     &cells
                         .into_iter()
@@ -669,7 +733,6 @@ fn negotiate_global_routes(board: &Board, all_connections: &[Connection]) -> Vec
                         .collect::<Vec<_>>(),
                 )
             })
-            .unwrap_or_default()
         })
         .collect()
 }
@@ -1339,6 +1402,12 @@ fn fan_out_plane_pads(
 ) {
     let mut failed = Vec::new();
     for pad in pads {
+        // one in a pour that already reaches the plane (a via or
+        // through-hole pad of its net there — or another pad's fanout
+        // just made) needs none of its own
+        if board.is_plane_net(pad.net) && reaches_plane(board, pad) {
+            continue;
+        }
         match tessera_detail::fanout_to_plane(board, pad) {
             Some(routed) if commit(board, pad.net, &routed, ids, full_span).is_some() => {
                 report.fanouts += 1;
@@ -1357,6 +1426,28 @@ fn fan_out_plane_pads(
             report.fanout_failed.push(pad.id);
         }
     }
+}
+
+/// True iff `pad`'s copper (with its pours) already joins its net's
+/// plane: some item of its island — a via, a through-hole pad — is on the
+/// plane layer.
+fn reaches_plane(board: &Board, pad: &Pad) -> bool {
+    let planes: Vec<LayerId> = board
+        .planes
+        .iter()
+        .filter(|p| p.net == pad.net)
+        .map(|p| p.layer)
+        .collect();
+    let center = pad.shape.center();
+    tessera_model::connectivity::pad_islands(board, pad.net)
+        .iter()
+        .find(|island| island.anchors.iter().any(|a| a.position == center))
+        .is_some_and(|island| {
+            island
+                .anchors
+                .iter()
+                .any(|a| a.layers.iter().any(|l| planes.contains(l)))
+        })
 }
 
 /// How many of the nearest plane-reaching items of its net a pad without
@@ -1765,5 +1856,93 @@ mod tests {
             tessera_model::connectivity::pad_islands(&board, gnd).len(),
             1
         );
+    }
+
+    /// A GND pour island on B.Cu (x 0–4 mm) cut off by a signal track at
+    /// x = 5 mm from the rest of the pour, whose only pad is boxed in by
+    /// that signal's copper on both layers: the island joins the pour
+    /// itself, over the track and back down.
+    #[test]
+    fn a_cut_off_pour_island_joins_the_pour_across_the_track() {
+        let mut board = two_layer_board();
+        let (f, b) = (LayerId(0), LayerId(1));
+        let (gnd, sig) = (NetId(1), NetId(2));
+        for (id, name) in [(gnd, "GND"), (sig, "S")] {
+            board.nets.insert(
+                id,
+                Net {
+                    id,
+                    name: name.to_string(),
+                    net_class: "Default".to_string(),
+                },
+            );
+        }
+        let pad_at = Point::new(18_000_000, 0);
+        board.pads.push(Pad {
+            id: PadId(0),
+            shape: PadShape::Circle(Circle::new(pad_at, 300_000)),
+            layers: vec![b],
+            net: gnd,
+            locked: false,
+            reference: None,
+            number: None,
+            drill_nm: None,
+        });
+        // the signal's copper over the pad on F.Cu, and round it on B.Cu
+        board.pads.push(Pad {
+            id: PadId(1),
+            shape: PadShape::Rect(tessera_geom::Rect::new(pad_at, 3_000_000, 3_000_000)),
+            layers: vec![f],
+            net: sig,
+            locked: false,
+            reference: None,
+            number: None,
+            drill_nm: None,
+        });
+        let r = 700_000;
+        let corners = [(-r, -r), (r, -r), (r, r), (-r, r), (-r, -r)];
+        let mut segments: Vec<Segment> = corners
+            .windows(2)
+            .map(|w| {
+                Segment::new(
+                    Point::new(pad_at.x + w[0].0, w[0].1),
+                    Point::new(pad_at.x + w[1].0, w[1].1),
+                )
+            })
+            .collect();
+        segments.push(Segment::new(
+            Point::new(5_000_000, -10_000_000),
+            Point::new(5_000_000, 10_000_000),
+        ));
+        for (k, segment) in segments.into_iter().enumerate() {
+            board.tracks.push(Track {
+                id: TrackId(u32::try_from(k).unwrap()),
+                segment,
+                width_nm: 200_000,
+                layer: b,
+                net: sig,
+                locked: false,
+            });
+        }
+        let fill = |polygon| tessera_model::ZoneFill {
+            net: gnd,
+            layer: b,
+            clearance_nm: 0,
+            polygon,
+            inflation_nm: 0,
+        };
+        board.zone_fills.push(fill(square(2_000_000, 0, 2_000_000)));
+        board.zone_fills.push(fill(tessera_geom::Polygon::new(vec![
+            Point::new(6_000_000, -4_000_000),
+            Point::new(20_000_000, -4_000_000),
+            Point::new(20_000_000, 4_000_000),
+            Point::new(6_000_000, 4_000_000),
+        ])));
+        let mut ids = Ids {
+            next_track: 100,
+            next_via: 0,
+        };
+        assert_eq!(stitch_lone_fills(&mut board, &mut ids, (f, b)), 1);
+        assert_eq!(board.vias.iter().filter(|v| v.net == gnd).count(), 2);
     }
 }

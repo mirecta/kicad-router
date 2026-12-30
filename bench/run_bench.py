@@ -40,7 +40,7 @@ BOARDS = {
     "electric-meter": "/home/miro/git/esp32-electric-meter/KiCAD/electric-meter.kicad_pcb",
     "sklennik": "/home/miro/git/esp32-iot-cert-tdoor/KiCAD/sklennik.kicad_pcb",
     "navcompico": "/home/miro/git/navcompico.off/CAD/navcompico/navcompico.kicad_pcb",
-    "navcoms": "/home/miro/git/navcoms/CAD/navcoms/navcompico.kicad_pcb",
+    "navcoms": "/home/miro/git/navcoms/CAD/navcoms/navcoms.kicad_pcb",
     "esp32-plc": "/home/miro/git/esp32-plc/Kicad/esp32-plc/esp32-plc.kicad_pcb",
     "royalblue54l-nfc-antenna": os.path.join(REPO, "corpus/2layer-trivial/royalblue54l-nfc-antenna/board.kicad_pcb"),
 }
@@ -201,7 +201,37 @@ for t in b.Tracks():
         vias += 1
     else:
         segs += 1; length += t.GetLength()
-print(json.dumps({"vias": vias, "track_items": segs, "track_length_mm": round(pcbnew.ToMM(length), 1)}))
+# detour: per routed net without a pour, its track length over the
+# Euclidean minimum spanning tree of its pads (1.0 = ideal, octilinear
+# routing can't reach it)
+poured = {z.GetNetCode() for z in b.Zones() if not z.GetIsRuleArea()}
+net_len = {}
+for t in b.Tracks():
+    if t.GetClass() != "PCB_VIA":
+        net_len[t.GetNetCode()] = net_len.get(t.GetNetCode(), 0) + t.GetLength()
+pads = {}
+for p in b.GetPads():
+    if p.GetNetCode() > 0:
+        pads.setdefault(p.GetNetCode(), []).append(p.GetPosition())
+def mst(pts):
+    seen = [pts[0]]; rest = pts[1:]; total = 0
+    while rest:
+        d, k = min((min(((a.x - q.x) ** 2 + (a.y - q.y) ** 2) for a in seen), k) for k, q in enumerate(rest))
+        total += d ** 0.5; seen.append(rest.pop(k))
+    return total
+ratios = []; sum_len = 0; sum_mst = 0
+for net, pts in pads.items():
+    if net in poured or len(pts) < 2 or net not in net_len:
+        continue
+    m = mst(pts)
+    if m < pcbnew.FromMM(1):
+        continue
+    sum_len += net_len[net]; sum_mst += m
+    ratios.append((net_len[net] / m, b.FindNet(net).GetNetname()))
+ratios.sort(reverse=True)
+print(json.dumps({"vias": vias, "track_items": segs, "track_length_mm": round(pcbnew.ToMM(length), 1),
+                  "detour": round(sum_len / sum_mst, 3) if sum_mst else None,
+                  "worst_detours": [[n, round(r, 2)] for r, n in ratios[:5]]}))
 sys.stdout.flush(); os._exit(0)
 '''
 
@@ -347,6 +377,9 @@ def bench_board(name, src, timeout, routers=("freerouting", "tessera"), previous
     d = os.path.join(OUT, name)
     os.makedirs(d, exist_ok=True)
     res = {"board": name, "source": src}
+    if not os.path.exists(src):
+        res["skipped"] = f"source board not found: {src}"
+        return res
     scratch = os.path.join(d, "original.kicad_pcb")
     with open(src, encoding="utf-8") as f:
         text, n_rescue = strip_rescue_layer(f.read())
@@ -397,9 +430,9 @@ def cell(r, key):
 
 def markdown(results):
     hdr = ("| Board | Layers | Nets (>=2 pads) | Baseline unconnected | "
-           "FR unconn. | FR new DRC | FR vias | FR length mm | FR time s | "
-           "T unconn. | T new DRC | T vias | T length mm | T time s |")
-    lines = [hdr, "|" + "---|" * 14]
+           "FR unconn. | FR new DRC | FR vias | FR length mm | FR detour | FR time s | "
+           "T unconn. | T new DRC | T vias | T length mm | T detour | T time s |")
+    lines = [hdr, "|" + "---|" * 16]
     notes = []
     for r in results:
         if "skipped" in r:
@@ -409,13 +442,13 @@ def markdown(results):
         for k in ("freerouting", "tessera"):
             x = r.get(k, {})
             if "unconnected" not in x:
-                row += ["FAIL"] + ["-"] * 3 + [str(x.get("runtime_s", "-"))]
+                row += ["FAIL"] + ["-"] * 4 + [str(x.get("runtime_s", "-"))]
                 notes.append(f"- {r['board']} / {k}: {x.get('error')}")
                 continue
             if x.get("error"):
                 notes.append(f"- {r['board']} / {k}: {x.get('error')}")
             row += [cell(x, "unconnected"), cell(x, "new_violations_total"), cell(x, "vias"),
-                    cell(x, "track_length_mm"), cell(x, "runtime_s")]
+                    cell(x, "track_length_mm"), cell(x, "detour"), cell(x, "runtime_s")]
         lines.append("| " + " | ".join(row) + " |")
     lines.append("")
     lines.append("New DRC violations by type (count increase vs. unrouted baseline, unconnected excluded):")

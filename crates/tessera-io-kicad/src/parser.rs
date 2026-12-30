@@ -201,10 +201,27 @@ fn parse_layers(
     let mut layer_map = HashMap::new();
     for (index, (_, name)) in copper.into_iter().enumerate() {
         let id = LayerId(u32::try_from(index).unwrap_or(u32::MAX));
-        board.layers.push(Layer::copper(id, name.clone()));
+        let mut layer = Layer::copper(id, name.clone());
+        layer.copper_thickness_nm = stackup_thickness_nm(root, &name);
+        board.layers.push(layer);
         layer_map.insert(name, id);
     }
     Ok(layer_map)
+}
+
+/// `(setup (stackup (layer "<name>" (thickness <mm>))))`, in nm.
+#[allow(clippy::cast_possible_truncation)]
+fn stackup_thickness_nm(root: &Sexpr, layer: &str) -> Option<i64> {
+    let mm: f64 = root
+        .find("setup")?
+        .find("stackup")?
+        .find_all("layer")
+        .find(|l| l.atom(1) == Some(layer))?
+        .find("thickness")?
+        .atom(1)?
+        .parse()
+        .ok()?;
+    (mm > 0.0).then(|| (mm * 1_000_000.0).round() as i64)
 }
 
 #[allow(clippy::cast_possible_truncation)]
@@ -261,6 +278,10 @@ fn parse_net_classes(
                     .unwrap_or(defaults.min_track_width_nm),
                 min_connection_nm: mm_from_json(rules, "min_connection")
                     .unwrap_or(defaults.min_connection_nm),
+                min_through_hole_nm: mm_from_json(rules, "min_through_hole_diameter")
+                    .unwrap_or(defaults.min_through_hole_nm),
+                min_via_diameter_nm: mm_from_json(rules, "min_via_diameter")
+                    .unwrap_or(defaults.min_via_diameter_nm),
             };
         }
     }
@@ -1326,6 +1347,25 @@ mod tests {
              not a plain ascending sort of KiCad's raw ordinals (0, 2, 4, 6), which \
              would wrongly put B.Cu (ordinal 2) second"
         );
+    }
+
+    #[test]
+    fn copper_thickness_comes_from_the_stackup() {
+        let text = FOUR_LAYER_BOARD.replacen(
+            "\t(net 0 \"\")",
+            "\t(setup (stackup (layer \"F.Cu\" (type \"copper\") (thickness 0.07)) \
+             (layer \"dielectric 1\" (type \"prepreg\") (thickness 0.1))))\n\t(net 0 \"\")",
+            1,
+        );
+        let parsed = parse_board(&text, None).unwrap();
+        let thickness: Vec<Option<i64>> = parsed
+            .board
+            .layers
+            .iter()
+            .map(|l| l.copper_thickness_nm)
+            .collect();
+        assert_eq!(thickness, vec![Some(70_000), None, None, None]);
+        assert_eq!(parsed.board.layers[1].thickness_nm(), 35_000);
     }
 
     #[test]

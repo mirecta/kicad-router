@@ -252,7 +252,7 @@ fn block_polygon(
             e.a.x as f64 + (e.b.x - e.a.x) as f64 * (y - e.a.y) as f64 / (e.b.y - e.a.y) as f64
         }));
         crossings.sort_by(f64::total_cmp);
-        for pair in crossings.chunks_exact(2) {
+        for pair in crossings.as_chunks::<2>().0 {
             let first = ((pair[0] - origin.x as f64) / CELL_NM as f64)
                 .ceil()
                 .max(0.0);

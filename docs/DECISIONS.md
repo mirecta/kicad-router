@@ -3951,3 +3951,107 @@ dropped vias are reported (`moved via:` / `dropped via:`; kmcp
 every via in place — thermal vias next to a pad, RF via fences.
 navcompico as the user has it: 4 GND stitches moved 0.2–0.5 mm, same
 result otherwise (0 unconnected, no new DRC findings, 23 vias).
+
+## Untangling: a detoured route and the routes in its way are redone together
+
+**Date:** 2026-12-30
+
+`optimize` reroutes one route at a time against all the others as they
+stand, so two routes that block each other's best path stay as they were
+laid: on navcompico five nets took one gap under the LC29H in net order,
+and a net that needed it more went round with vias. After rip-up's
+rescues are done (`rejoin_elsewhere` included — run before them,
+untangling took the room one rescue needed and left a link unrouted),
+each routed link that has a via or runs more than 15 % + 1 mm over its
+octilinear length gets a direct path planned on the board without this
+run's routes. If that path has fewer vias, or as many and is at least
+10 % shorter, the routes it crosses (at most `MAX_BLOCKERS`, none a diff
+pair member) are taken out with it, the link is routed first and they
+after it — in their order, else reversed — and the result kept only if
+all route and the group has fewer vias, or as many and is shorter;
+`optimize` then runs once more over everything, since a group redone in a
+new order leaves room beside it (without that pass about half the gain
+was lost). The direct path is not steered round routes with rip-up's
+`OwnCopper` cost: steered, it hopped layers to dodge them and came out
+worse than the route it was meant to beat, so almost nothing qualified.
+
+Bench (route → refill → route; `detour` = each pour-less net's track
+length over the Euclidean spanning tree of its pads, now a bench
+column), before → after, together with the changes below: servo 24 → 16
+vias, 321 → 291 mm, detour 1.185 → 1.133; electric-meter 9 → 5 vias;
+sklennik 36 → 27 vias, 1662 → 1613 mm, 1.305 → 1.277; esp32-plc 139 →
+122 vias, 143 → 206 s (untangling plus one more `optimize`); navcoms
+(source board since changed) 125 → 109 vias, detour 1.289 → 1.244.
+Untangling alone, one pass, kept every board at 0 unconnected with no
+new DRC findings.
+
+## Current-carrying nets: width by IPC-2221, drop reported
+
+**Date:** 2026-12-30
+
+`--current NET=AMPS` (kmcp `currents`) widens the net to what IPC-2221's
+fit (`I = k·ΔT^0.44·A^0.725`, k 0.048 outer / 0.024 inner — the formula
+KiCad's calculator uses) asks for on its most demanding signal layer,
+with the stackup's copper thickness (now parsed, 35 µm when absent) and
+`--temp-rise` (10 °C default), never below the class width. One width
+per net because the router has one per net; on a board with inner
+signal layers that is the inner width, conservative on the outer ones.
+After routing it reports the worst pad-to-pad path — least resistance
+per pair over a network of the net's tracks (split where another track
+end or via lands on them), via barrels (25 µm plating, 1.6 mm) and pads,
+the highest of those — with resistance and the drop at that current,
+and tracks narrower than needed (the user's own, or necks out of
+fine-pitch pads). A net carried by a pour or plane is only reported as
+such: current spreads through copper the router doesn't model.
+
+## A cut-off pour island may join the pour itself, not only a pad
+
+**Date:** 2026-12-30
+
+`track_from_fill` (a lone pour island no via can join) tried the 8
+nearest (spot in the island, pad-island anchor) pairs — on navcompico all
+eight went from neighbouring spots to the same boxed-in target, and a
+16 mm² GND island stayed `isolated_copper`. Targets now include spots
+well inside the pad-holding fills of the net near the island (the rest
+of the pour is usually just across the track that cut it off: two vias
+over it), and each target is tried once, from its nearest start.
+
+## Inner layers poured by one net are planes; pads on a pour share a fanout
+
+**Date:** 2026-12-30
+
+An inner layer not given as `--plane` whose zones are all of one net and
+cover at least 80 % of the outline is taken as that net's plane
+(`plane from zone:` line; `--no-zone-planes` routes on it). Without
+this, navcompico's signals went through In1.Cu GND and In2.Cu +3.3V and
+slotted both planes under the ESP32.
+
+A plane pad gets no fanout of its own when its copper — its pour
+included — already reaches the plane layer (a via or through-hole pad
+of its net in the island, or another pad's fanout just made): pads on
+one F.Cu GND pour need one via between them. navcoms unrouted: 64 → 57
+fanouts, same DRC; a partly routed board, whose pours already carry
+vias, gains more.
+
+## No new vias in SMD pads; via sizes meet the board's minimums
+
+**Date:** 2026-12-30
+
+Own-net pads never blocked a via, so fanouts and layer changes landed in
+SMD pads — 32 of 47 vias on navcoms-lte (LGA modem, 0603s), which wick
+solder unless filled and capped. Every SMD pad (no drill) is now also a
+no-net, vias-only obstacle at zero clearance, so no new via touches one
+(`--via-in-pad` / `Board::via_in_pad` allows them for filled-via fabs).
+navcoms-lte through kmcp's passes: 0 of 53 vias in pads (was 33 of 48),
+0 unconnected either way, no new DRC findings. The cost shows on
+navcompico, whose LC29H (F.Cu) and GPS module (B.Cu) sit back to back:
+34 of its vias were in pads, and without them 3 links stay unrouted
+(84 vias, was 101) and a small FB pour necks to 0.06–0.08 mm
+(`connection_width`). A failed link that would route with a via in a pad
+is reported (`routes with a via in an SMD pad`; kmcp adds a note) so the
+user can choose filled vias or more room.
+
+`via_size_for` also raises a class's via drill to the board's
+`min_through_hole_diameter` and its diameter to `min_via_diameter`
+(both now parsed), before the annular-ring rule: a 0.2 mm class drill on
+a board whose min hole was 0.3 mm gave 126 `drill_out_of_range`.

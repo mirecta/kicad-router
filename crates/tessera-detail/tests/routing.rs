@@ -788,3 +788,32 @@ fn keeps_off_grazing_its_own_nets_copper() {
         assert!(!grazes, "{segment:?} grazes {own:?}");
     }
 }
+
+/// A new via never lands in an SMD pad, not even one of its own net —
+/// unless the board is fabbed with filled vias (`Board::via_in_pad`).
+#[test]
+fn no_new_via_in_an_smd_pad_unless_allowed() {
+    let mut board = two_layer_board_with_class(200_000, 250_000);
+    let net = add_net(&mut board, 1, "GND");
+    let smd = Point::new(0, 0);
+    board.pads.push(Pad {
+        id: PadId(0),
+        shape: PadShape::Circle(Circle::new(smd, 900_000)),
+        layers: vec![LayerId(0)],
+        net,
+        locked: false,
+        reference: None,
+        number: None,
+        drill_nm: None,
+    });
+    let fits =
+        |board: &Board, at| tessera_detail::ViaCheck::new(board).fits(net, at, 600_000, 300_000);
+    assert!(!fits(&board, smd), "in its own net's SMD pad");
+    assert!(
+        !fits(&board, Point::new(400_000, 0)),
+        "overlapping its edge"
+    );
+    assert!(fits(&board, Point::new(1_300_000, 0)), "just beside it");
+    board.via_in_pad = true;
+    assert!(fits(&board, smd), "allowed for filled vias");
+}
