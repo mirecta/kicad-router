@@ -251,40 +251,57 @@ fn better_strategy(
     full_span: (LayerId, LayerId),
 ) -> Strategy {
     let failures = |r: &Strategy| r.routes.iter().filter(|x| x.is_none()).count();
-    // the two strategies work on their own copies of the board: side by
-    // side on two threads
-    let both = |connections: &[Connection], waypoints: &[&[Point]]| {
-        let (sequential, negotiated) = std::thread::scope(|scope| {
-            let negotiated = scope.spawn(|| {
-                route_strategy(board, connections, waypoints, ids.clone(), full_span, true)
-            });
-            let sequential =
-                route_strategy(board, connections, waypoints, ids.clone(), full_span, false);
-            (
-                sequential,
-                negotiated.join().expect("routing thread panicked"),
-            )
-        });
+    // Should links fail, they are tried again with the longest links first
+    // — they have the fewest ways across the board, the short ones can
+    // still find a way round them (what a designer does: buses and long
+    // runs first, local hops last); that order is kept only if fewer links
+    // fail. Both orders, each with both strategies on its own copy of the
+    // board, run side by side on four threads: the retry then costs no
+    // wall time over the first try (it once doubled a first pass).
+    let mut order: Vec<usize> = (0..connections.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(link_length(&connections[i])));
+    let long_first: Vec<Connection> = order.iter().map(|&i| connections[i].clone()).collect();
+    let long_waypoints: Vec<&[Point]> = order.iter().map(|&i| waypoints[i]).collect();
+    let pick = |sequential: Strategy, negotiated: Strategy| {
         if failures(&negotiated) < failures(&sequential) {
             negotiated
         } else {
             sequential
         }
     };
-    let chosen = both(connections, waypoints);
-    if failures(&chosen) == 0 {
-        return chosen;
-    }
-    // Links still fail: try again with the longest links first — they
-    // have the fewest ways across the board, the short ones can still
-    // find a way round them (what a designer does: buses and long runs
-    // first, local hops last). Kept only if fewer links fail.
-    let mut order: Vec<usize> = (0..connections.len()).collect();
-    order.sort_by_key(|&i| std::cmp::Reverse(link_length(&connections[i])));
-    let long_first: Vec<Connection> = order.iter().map(|&i| connections[i].clone()).collect();
-    let long_waypoints: Vec<&[Point]> = order.iter().map(|&i| waypoints[i]).collect();
-    let longest = both(&long_first, &long_waypoints);
-    if failures(&longest) < failures(&chosen) {
+    let (chosen, longest) = std::thread::scope(|scope| {
+        let negotiated = scope
+            .spawn(|| route_strategy(board, connections, waypoints, ids.clone(), full_span, true));
+        let long_negotiated = scope.spawn(|| {
+            route_strategy(
+                board,
+                &long_first,
+                &long_waypoints,
+                ids.clone(),
+                full_span,
+                true,
+            )
+        });
+        let long_sequential = scope.spawn(|| {
+            route_strategy(
+                board,
+                &long_first,
+                &long_waypoints,
+                ids.clone(),
+                full_span,
+                false,
+            )
+        });
+        let sequential =
+            route_strategy(board, connections, waypoints, ids.clone(), full_span, false);
+        let join = |h: std::thread::ScopedJoinHandle<'_, Strategy>| {
+            h.join().expect("routing thread panicked")
+        };
+        let chosen = pick(sequential, join(negotiated));
+        let longest = pick(join(long_sequential), join(long_negotiated));
+        (chosen, longest)
+    });
+    if failures(&chosen) > 0 && failures(&longest) < failures(&chosen) {
         longest
     } else {
         chosen

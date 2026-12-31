@@ -4091,3 +4091,15 @@ vias, 1108 mm; `connection_width` 2 → 3, the same thin fanout necks on
 GND / U4-FB); servo-controller 16 → 15 vias; sklennik, navcoms,
 esp32-plc identical. Time: sklennik 165 → 105 s, navcoms 31 → 18 s,
 esp32-plc 206 → 388 s (a pass with failures pays the retry).
+
+**Follow-up: both orders run at once.** The retry ran only after the
+first try had failed, so it doubled that pass: esp32-plc went from 206 s
+to 388 s, because its first pass leaves 1 link that the second pass then
+routes anyway. Retrying only on later passes (those with
+`--reroutable-from`) brought navcompico back to 3 unconnected: the
+longest-first order is needed in the first pass already. Now the net-id
+order and the longest-first order, each with both strategies, run at the
+same time on four threads, and the choice is the same as before (longest
+first only if links fail and it fails fewer). The results are identical
+on the whole bench, and the times are esp32-plc 388 → 239 s,
+navcompico 69 → 39 s and sklennik 105 → 98 s.
