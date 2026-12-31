@@ -4055,3 +4055,39 @@ user can choose filled vias or more room.
 `min_through_hole_diameter` and its diameter to `min_via_diameter`
 (both now parsed), before the annular-ring rule: a 0.2 mm class drill on
 a board whose min hole was 0.3 mm gave 126 `drill_out_of_range`.
+
+## Longest links first when links fail; the two strategies run side by side
+
+**Date:** 2026-12-31
+
+Links were routed in net-id order — stable, but arbitrary. Compared with
+the user's own routing of navcompico (97 vias, 3 in pads, all on the
+ESP32 module): the ESP32 → level-shifter buses run first as 45° bundles,
+and the B.Cu under the TSSOP that sits on the LC29H's belly is left for
+the short TSSOP ↔ module hops. Tessera laid the long buses down as
+vertical B.Cu runs into exactly that space, then had no way left for
+three short links (RXD1, VDD_EXT, 1PPS) once vias in pads were banned.
+
+Tried on the whole benchmark (route → refill → route):
+
+- cheaper diagonals (`DIAG_EXTRA` 700 → 500 / 300): 3–6 % shorter, but
+  more vias and, at 300, a lost link on esp32-plc and new DRC — not kept;
+- buses as bundles (links whose both ends are near, ordered across the
+  bus, each pulled beside the last with a capped `Coupling`): routed
+  first, navcompico 3 → 9 unconnected; as a keep-if-better step after
+  routing, esp32-plc 0 → 1 and 2.7× the time — not kept;
+- order shortest first: navcompico 2, more vias; **longest first:
+  navcompico 0 unconnected**, every board 0, but more vias and length
+  where nothing failed before.
+
+Kept: if the chosen strategy leaves links unrouted, both strategies run
+again with the longest links first, and that is kept if fewer fail.
+Boards that route anyway are untouched. Sequential-only for the retry
+lost navcompico again (the negotiated one won), so both run — on two
+threads, each on its own board copy, which also halves the normal time.
+
+Bench: navcompico 3 → **0** unconnected with no via in an SMD pad (97
+vias, 1108 mm; `connection_width` 2 → 3, the same thin fanout necks on
+GND / U4-FB); servo-controller 16 → 15 vias; sklennik, navcoms,
+esp32-plc identical. Time: sklennik 165 → 105 s, navcoms 31 → 18 s,
+esp32-plc 206 → 388 s (a pass with failures pays the retry).
