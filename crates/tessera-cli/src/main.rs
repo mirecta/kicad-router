@@ -10,12 +10,77 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("route") {
         route_command(&args[2..])
+    } else if args.get(1).map(String::as_str) == Some("current") {
+        current_command(&args[2..])
     } else {
         eprintln!(
             "Usage: tessera-cli route [--plane LAYER=NET]... [--no-pours] [--track-net NET]... [--hard-fill NET]... [--keep-vias] [--no-zone-planes] [--via-in-pad] [--current NET=AMPS]... [--temp-rise C] [--reroutable-from ORIGINAL.kicad_pcb] [--new-items FILE.json] <input.kicad_pcb> <output.kicad_pcb>"
         );
+        eprintln!(
+            "       tessera-cli current --current NET=AMPS... [--temp-rise C] <board.kicad_pcb>"
+        );
         std::process::exit(2);
     }
+}
+
+/// `tessera-cli current --current NET=AMPS... [--temp-rise C] <board>`:
+/// the `--current` report of `route` for a board as it is (routed by hand
+/// or earlier), without routing anything: width needed per layer and
+/// routed, resistance and voltage drop of the worst pad-to-pad path, and
+/// tracks narrower than needed.
+fn current_command(args: &[String]) -> Result<()> {
+    let mut currents = Vec::new();
+    let mut temp_rise_c = DEFAULT_TEMP_RISE_C;
+    let mut input = None;
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        if arg == "--current" {
+            let spec = rest.next().context("--current needs NET=AMPS")?;
+            let (net, amps) = spec
+                .rsplit_once('=')
+                .with_context(|| format!("--current {spec}: expected NET=AMPS"))?;
+            let amps: f64 = amps
+                .parse()
+                .ok()
+                .filter(|a: &f64| *a > 0.0)
+                .with_context(|| format!("--current {spec}: AMPS must be a positive number"))?;
+            currents.push((net.to_string(), amps));
+        } else if arg == "--temp-rise" {
+            let value = rest.next().context("--temp-rise needs degrees C")?;
+            temp_rise_c = value
+                .parse()
+                .ok()
+                .filter(|t: &f64| *t > 0.0)
+                .with_context(|| format!("--temp-rise {value}: expected a positive number"))?;
+        } else if input.is_none() && !arg.starts_with("--") {
+            input = Some(arg);
+        } else {
+            anyhow::bail!("current: unexpected argument {arg}");
+        }
+    }
+    let input = PathBuf::from(input.context("current: no board given")?);
+    anyhow::ensure!(
+        !currents.is_empty(),
+        "current: give at least one --current NET=AMPS"
+    );
+    let text =
+        fs::read_to_string(&input).with_context(|| format!("reading {}", input.display()))?;
+    let pro_text = fs::read_to_string(input.with_extension("kicad_pro")).ok();
+    let board = tessera_io_kicad::parser::parse_board(&text, pro_text.as_deref())
+        .with_context(|| format!("parsing {}", input.display()))?
+        .board;
+    let mut nets = Vec::new();
+    for (name, amps) in &currents {
+        let net = board
+            .nets
+            .values()
+            .find(|n| &n.name == name)
+            .with_context(|| format!("--current: no net named {name}"))?
+            .id;
+        nets.push((net, *amps));
+    }
+    print_currents(&board, &nets, temp_rise_c);
+    Ok(())
 }
 
 /// `tessera-cli route <input.kicad_pcb> <output.kicad_pcb>`: ingest,
@@ -664,7 +729,19 @@ fn print_currents(
             .iter()
             .map(|(l, w)| format!("{} {} mm", layer_name(*l), mm(*w)))
             .collect();
-        let width = board.track_width_for(net).unwrap_or(0);
+        let widths = board
+            .tracks
+            .iter()
+            .filter(|t| t.net == net)
+            .map(|t| t.width_nm);
+        let routed = match (widths.clone().min(), widths.max()) {
+            (Some(lo), Some(hi)) if lo != hi => format!("{}-{}", mm(lo), mm(hi)),
+            (Some(w), _) => mm(w),
+            _ => format!(
+                "{} (no tracks)",
+                mm(board.track_width_for(net).unwrap_or(0))
+            ),
+        };
         let path = match check.worst {
             Some((a, b, ohms, length)) => format!(
                 "; worst path {} -> {}: {} mm, {:.1} mOhm, {:.0} mV",
@@ -683,9 +760,8 @@ fn print_currents(
             None => String::new(),
         };
         eprintln!(
-            "current: {name} {amps} A ({temp_rise_c} C rise) needs {}; routed at {} mm{path}",
-            needs.join(", "),
-            mm(width)
+            "current: {name} {amps} A ({temp_rise_c} C rise) needs {}; routed at {routed} mm{path}",
+            needs.join(", ")
         );
         if let Some((segment, layer, w)) = check.narrow.iter().min_by_key(|(_, _, w)| *w) {
             #[allow(clippy::cast_precision_loss)]
